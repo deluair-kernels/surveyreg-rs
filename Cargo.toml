@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/surveyreg-core", "crates/surveyreg-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Md Deluair Hossen"]
+description = "Complex probability-survey regression, logistic/multinomial/ordinal, Cox PH survival, Rao-Scott frequency tests, replicate weights, and GREG/raking calibration in Pure Base Rust"
+readme = "README.md"
+keywords = ["survey", "econometrics", "survival-analysis", "rao-scott", "calibration"]
+categories = ["science", "mathematics", "algorithms"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

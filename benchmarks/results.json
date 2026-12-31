@@ -1,0 +1,65 @@
+{
+  "repo": "surveyreg-rs",
+  "crate": "surveyreg",
+  "domain": "econometrics",
+  "measured_at_utc": "2026-12-31T01:38:45Z",
+  "primary_host": "m5",
+  "threads_available": 10,
+  "engines": {
+    "rust_m5": {
+      "median_ms": 153.919,
+      "scale_ms_median": 153.919,
+      "peak_rss_mib": 79.062,
+      "n_obs": 20000,
+      "n_replicates": 44,
+      "threads": 10,
+      "workload": "N=20000, 44 Fay-BRR(0.3) replicates, DOMAIN binary SURVEYLOGISTIC (std::thread::scope)"
+    },
+    "rust_1t_m5": {
+      "median_ms": 357.044,
+      "scale_ms_median": 357.044,
+      "peak_rss_mib": 78.938,
+      "n_obs": 20000,
+      "n_replicates": 44,
+      "threads": 1,
+      "workload": "N=20000, 44 Fay-BRR(0.3) replicates, DOMAIN binary SURVEYLOGISTIC (single-threaded)"
+    },
+    "python_m5": {
+      "median_ms": 521.86,
+      "scale_ms_median": 521.86,
+      "peak_rss_mib": 98.25,
+      "n_obs": 20000,
+      "n_replicates": 44,
+      "threads": 1,
+      "workload": "N=20000, 44 Fay-BRR(0.3) replicates, DOMAIN binary IRLS (NumPy)"
+    },
+    "rust_cox_m5": {
+      "median_ms": 50.669,
+      "peak_rss_mib": 20.609,
+      "n_obs": 20000,
+      "threads": 1,
+      "workload": "N=20000 SURVEYPHREG Efron Cox PH + Lin-Wei-Ying Taylor SEs"
+    },
+    "r_m5": {
+      "median_ms": 1804.155,
+      "scale_ms_median": 1804.155,
+      "peak_rss_mib": 207.266,
+      "n_obs": 20000,
+      "threads": 1,
+      "workload": "N=20000 R survival::coxph(ties='efron', cluster(psu), weights)"
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 3.39,
+    "rust_1t_vs_python": 1.46,
+    "rust_vs_r": 35.61
+  },
+  "parity": {
+    "max_abs_diff": 4.293144018063799e-07,
+    "max_rel_diff": 1.2351033219029358e-06,
+    "python_analytical_max_abs_diff": 3.83018061711482e-11,
+    "python_analytical_max_rel_diff": 1.4728466777192105e-12,
+    "r_models_max_abs_diff": 4.293144018063799e-07,
+    "r_models_max_rel_diff": 1.2351033219029358e-06
+  }
+}
