@@ -169,11 +169,11 @@ pub fn fit_surveyphreg(
         }
     }
     for (i, &t) in time.iter().enumerate() {
-        if !t.is_finite() || t <= 0.0 {
+        if !t.is_finite() || t < 0.0 {
             let in_dom = domain.map(|d| d[i]).unwrap_or(true);
             if in_dom {
                 return Err(SurveyError::InvalidValue(format!(
-                    "time[{i}]={t} must be finite and > 0"
+                    "time[{i}]={t} must be finite and >= 0"
                 )));
             }
         }
@@ -204,6 +204,12 @@ pub fn fit_surveyphreg(
         if !in_dom || w_full[i] <= 0.0 {
             continue;
         }
+        if x[i * n_features..(i + 1) * n_features]
+            .iter()
+            .any(|v| !v.is_finite())
+        {
+            return Err(SurveyError::InvalidValue("nonfinite Cox predictor".into()));
+        }
         n_domain += 1;
         sum_w_dom += w_full[i];
         if status[i] {
@@ -232,6 +238,17 @@ pub fn fit_surveyphreg(
 
     let p = n_features;
 
+    // A stratum-specific shift cancels from every partial likelihood term.
+    let mut centered = x.to_vec();
+    for indices in &sorted_strata {
+        for &i in indices {
+            for j in 0..p {
+                centered[i * p + j] -= x[indices[0] * p + j];
+            }
+        }
+    }
+    let x = centered.as_slice();
+
     // Fit full sample
     let eval_cox = |beta: &[f64], weights: &[f64]| -> (f64, Vec<f64>, Vec<f64>) {
         let mut ll = 0.0;
@@ -242,6 +259,9 @@ pub fn fit_surveyphreg(
             let mut s0 = 0.0;
             let mut s1 = vec![0.0; p];
             let mut s2 = vec![0.0; p * p];
+            let mut d1 = vec![0.; p];
+            let mut d2 = vec![0.; p * p];
+            let mut xbar = vec![0.; p];
 
             let mut pos = 0usize;
             while pos < idxs.len() {
@@ -256,8 +276,8 @@ pub fn fit_surveyphreg(
                 let mut d_count = 0usize;
                 let mut w_ev_sum = 0.0;
                 let mut d0 = 0.0;
-                let mut d1 = vec![0.0; p];
-                let mut d2 = vec![0.0; p * p];
+                d1.fill(0.);
+                d2.fill(0.);
 
                 for &i in &idxs[pos..end] {
                     let wi = weights[i];
@@ -269,7 +289,10 @@ pub fn fit_surveyphreg(
                     for j in 0..p {
                         eta += xi[j] * beta[j];
                     }
-                    let ri = eta.clamp(-50.0, 50.0).exp();
+                    if !eta.is_finite() || eta.abs() > 300. {
+                        return (f64::NEG_INFINITY, grad, info);
+                    }
+                    let ri = eta.exp();
                     let wri = wi * ri;
 
                     s0 += wri;
@@ -308,7 +331,7 @@ pub fn fit_surveyphreg(
                         };
                         let sk0 = (s0 - ck * d0).max(1e-300);
                         ll -= w_bar * sk0.ln();
-                        let mut xbar = vec![0.0; p];
+
                         for a in 0..p {
                             xbar[a] = (s1[a] - ck * d1[a]) / sk0;
                             grad[a] -= w_bar * xbar[a];
@@ -374,6 +397,11 @@ pub fn fit_surveyphreg(
             }
         }
         let (ll, _, info) = eval_cox(&beta, weights);
+        if !ll.is_finite() {
+            return Err(SurveyError::ConvergenceFailure(
+                "nonfinite Cox likelihood".into(),
+            ));
+        }
         let inv_hess = invert_matrix(&info, p)?;
         Ok((beta, inv_hess, ll, iters, converged))
     };
@@ -400,7 +428,10 @@ pub fn fit_surveyphreg(
             sandwich_sym(&inv_hess, &meat, p)?
         }
         _ => design.replicate_variance(&beta, spec.n_boot, spec.seed, |w_rep| {
-            let (b_r, _, _, _, _) = solve_cox(w_rep, Some(&beta))?;
+            let (b_r, _, _, _, ok) = solve_cox(w_rep, Some(&beta))?;
+            if !ok {
+                return Err(SurveyError::ConvergenceFailure("Cox replicate".into()));
+            }
             Ok(b_r)
         })?,
     };
@@ -495,17 +526,18 @@ fn compute_lin_wei_ying_weighted_scores(
         start: usize,
         end: usize,
         d_count: usize,
-        xbar_avg: Vec<f64>,
+        offset: usize,
         h_sum: f64,
-        hx_sum: Vec<f64>,
+
         ev_a: f64,
-        ev_b: Vec<f64>,
     }
 
     for idxs in sorted_strata {
         let mut s0 = 0.0;
         let mut s1 = vec![0.0; p];
-        let mut blocks: Vec<TimeBlock> = Vec::new();
+        let mut blocks: Vec<TimeBlock> = Vec::with_capacity(idxs.len());
+        let mut terms = Vec::with_capacity(3 * p * idxs.len());
+        let mut d1 = vec![0.; p];
 
         // 1. Descending time sweep (idxs is sorted descending by time) to gather S0, S1 and blocks
         let mut pos = 0usize;
@@ -518,7 +550,7 @@ fn compute_lin_wei_ying_weighted_scores(
             let mut d_count = 0usize;
             let mut w_ev_sum = 0.0;
             let mut d0 = 0.0;
-            let mut d1 = vec![0.0; p];
+            d1.fill(0.);
 
             for &i in &idxs[pos..end] {
                 let wi = weights[i];
@@ -530,7 +562,7 @@ fn compute_lin_wei_ying_weighted_scores(
                 for j in 0..p {
                     eta += xi[j] * beta[j];
                 }
-                let ri = eta.clamp(-50.0, 50.0).exp();
+                let ri = eta.exp();
                 let wri = wi * ri;
                 s0 += wri;
                 for j in 0..p {
@@ -546,11 +578,13 @@ fn compute_lin_wei_ying_weighted_scores(
                 }
             }
 
-            let mut xbar_avg = vec![0.0; p];
+            let offset = terms.len();
+            terms.resize(offset + 3 * p, 0.);
+            let (xbar_avg, other) = terms[offset..].split_at_mut(p);
+            let (hx_sum, ev_b) = other.split_at_mut(p);
             let mut h_sum = 0.0;
-            let mut hx_sum = vec![0.0; p];
+
             let mut ev_a = 0.0;
-            let mut ev_b = vec![0.0; p];
 
             if d_count > 0 && s0 > 0.0 {
                 let w_bar = w_ev_sum / (d_count as f64);
@@ -577,11 +611,10 @@ fn compute_lin_wei_ying_weighted_scores(
                 start: pos,
                 end,
                 d_count,
-                xbar_avg,
+                offset,
                 h_sum,
-                hx_sum,
+
                 ev_a,
-                ev_b,
             });
             pos = end;
         }
@@ -589,12 +622,15 @@ fn compute_lin_wei_ying_weighted_scores(
         // 2. Ascending time sweep (reverse over blocks) accumulating H0(t_m) and H1(t_m)
         let mut cum_h0 = 0.0;
         let mut cum_h1 = vec![0.0; p];
+        let mut prev_h1 = vec![0.; p];
         for blk in blocks.iter().rev() {
+            let (xbar_avg, other) = terms[blk.offset..].split_at(p);
+            let (hx_sum, ev_b) = other.split_at(p);
             let prev_h0 = cum_h0;
-            let prev_h1 = cum_h1.clone();
+            prev_h1.copy_from_slice(&cum_h1);
             cum_h0 += blk.h_sum;
             for (j, ch1) in cum_h1.iter_mut().enumerate().take(p) {
-                *ch1 += blk.hx_sum[j];
+                *ch1 += hx_sum[j];
             }
 
             for &i in &idxs[blk.start..blk.end] {
@@ -607,14 +643,14 @@ fn compute_lin_wei_ying_weighted_scores(
                 for j in 0..p {
                     eta += xi[j] * beta[j];
                 }
-                let ri = eta.clamp(-50.0, 50.0).exp();
+                let ri = eta.exp();
                 let row = &mut scores[i * p..(i + 1) * p];
 
                 if status[i] && blk.d_count > 0 {
                     // Event at t_m: strictly prior times use (prev_h0, prev_h1); current block uses (xbar_avg, ev_a, ev_b)
                     for j in 0..p {
-                        let l_ij = (xi[j] - blk.xbar_avg[j])
-                            - ri * ((prev_h0 + blk.ev_a) * xi[j] - (prev_h1[j] + blk.ev_b[j]));
+                        let l_ij = (xi[j] - xbar_avg[j])
+                            - ri * ((prev_h0 + blk.ev_a) * xi[j] - (prev_h1[j] + ev_b[j]));
                         row[j] = wi * l_ij;
                     }
                 } else {
@@ -654,35 +690,53 @@ fn compute_weighted_concordance(
             }
             etas.push(e);
         }
-        // Only subsample pairs if stratum is massive to stay fast, else exact O(m^2)
-        if m <= 4000 {
-            for a in 0..m {
-                let ia = idxs[a];
-                for b in (a + 1)..m {
-                    let ib = idxs[b];
-                    // ib has smaller or equal time
-                    if (time[ia] - time[ib]).abs() <= 1e-14 {
-                        continue;
-                    }
-                    if !status[ib] {
-                        continue;
-                    }
-                    let w_pair = weights[ia] * weights[ib];
-                    den += w_pair;
-                    if etas[b] > etas[a] {
-                        num += w_pair;
-                    } else if (etas[b] - etas[a]).abs() <= 1e-14 {
-                        num += 0.5 * w_pair;
-                    }
+        // A Fenwick tree contains only strictly later observations. Query all
+        // events in a tied time block before inserting any member of the block.
+        let mut levels = etas.clone();
+        levels.sort_unstable_by(f64::total_cmp);
+        levels.dedup();
+        let ranks: Vec<_> = etas
+            .iter()
+            .map(|e| levels.partition_point(|x| x < e) + 1)
+            .collect();
+        let mut tree = vec![0.; levels.len() + 1];
+        let mut later = 0.;
+        let mut start = 0;
+        while start < m {
+            let mut end = start + 1;
+            while end < m && time[idxs[start]] == time[idxs[end]] {
+                end += 1;
+            }
+            let prefix = |mut k: usize| {
+                let mut sum = 0.;
+                while k > 0 {
+                    sum += tree[k];
+                    k &= k - 1;
+                }
+                sum
+            };
+            for j in start..end {
+                let i = idxs[j];
+                if status[i] {
+                    den += weights[i] * later;
+                    num += weights[i] * 0.5 * (prefix(ranks[j] - 1) + prefix(ranks[j]));
                 }
             }
-        } else {
-            return 0.5;
+            for j in start..end {
+                let mut k = ranks[j];
+                let w = weights[idxs[j]];
+                later += w;
+                while k < tree.len() {
+                    tree[k] += w;
+                    k += k.isolate_lowest_one();
+                }
+            }
+            start = end;
         }
     }
-    if den > 0.0 {
+    if den > 0. {
         num / den
     } else {
-        0.5
+        f64::NAN
     }
 }

@@ -189,6 +189,14 @@ pub fn fit_surveylogistic(
     for i in 0..n_obs {
         let in_dom = domain.map(|d| d[i]).unwrap_or(true);
         if in_dom && w_full[i] > 0.0 {
+            if x[i * n_features..(i + 1) * n_features]
+                .iter()
+                .any(|v| !v.is_finite())
+            {
+                return Err(SurveyError::InvalidValue(
+                    "nonfinite logistic predictor".into(),
+                ));
+            }
             n_domain += 1;
             sum_w_dom += w_full[i];
             if y_cat[i] > max_cat {
@@ -199,6 +207,11 @@ pub fn fit_surveylogistic(
     if n_domain < 2 {
         return Err(SurveyError::InvalidDesign(
             "SURVEYLOGISTIC requires at least 2 in-domain observations".into(),
+        ));
+    }
+    if max_cat >= n_domain {
+        return Err(SurveyError::InvalidValue(
+            "outcome codes must be contiguous from zero".into(),
         ));
     }
     let n_categories = (max_cat + 1).max(2);
@@ -472,7 +485,11 @@ fn fit_binary_impl(
             sandwich_sym(&fit.inv_hess, &meat, p)?
         }
         _ => design.replicate_variance(&fit.params, spec.n_boot, spec.seed, |w_rep| {
-            Ok(solve_binary(w_rep, Some(&fit.params))?.params)
+            let r = solve_binary(w_rep, Some(&fit.params))?;
+            if !r.converged {
+                return Err(SurveyError::ConvergenceFailure("logistic replicate".into()));
+            }
+            Ok(r.params)
         })?,
     };
     let vcov_srs = srs_sandwich_from_scores(&scores, &fit.inv_hess, domain, n_obs, p)?;
@@ -721,7 +738,11 @@ fn fit_multinomial_impl(
             sandwich_sym(&fit.inv_hess, &meat, dim)?
         }
         _ => design.replicate_variance(&fit.params, spec.n_boot, spec.seed, |w_rep| {
-            Ok(solve_multinom(w_rep, Some(&fit.params))?.params)
+            let r = solve_multinom(w_rep, Some(&fit.params))?;
+            if !r.converged {
+                return Err(SurveyError::ConvergenceFailure("logistic replicate".into()));
+            }
+            Ok(r.params)
         })?,
     };
     let vcov_srs = srs_sandwich_from_scores(&scores, &fit.inv_hess, domain, n_obs, dim)?;
@@ -1044,7 +1065,11 @@ fn fit_ordinal_impl(
             sandwich_sym(&fit.inv_hess, &meat, dim)?
         }
         _ => design.replicate_variance(&fit.params, spec.n_boot, spec.seed, |w_rep| {
-            Ok(solve_ordinal(w_rep, &fit.params)?.params)
+            let r = solve_ordinal(w_rep, &fit.params)?;
+            if !r.converged {
+                return Err(SurveyError::ConvergenceFailure("logistic replicate".into()));
+            }
+            Ok(r.params)
         })?,
     };
     let vcov_srs = srs_sandwich_from_scores(&scores, &fit.inv_hess, domain, n_obs, dim)?;
@@ -1131,12 +1156,15 @@ fn finalize_logistic_result_with_wald_indices(
                 sub_v.push(vcov[i * dim + j]);
             }
         }
-        let sol = solve_linear(&sub_v, &sub_b, k).unwrap_or_else(|_| vec![0.0; k]);
-        let chi2: f64 = sub_b.iter().zip(sol.iter()).map(|(b, s)| b * s).sum();
-        let chi2 = chi2.max(0.0);
-        let f_stat = chi2 / (k as f64);
-        let p_val = crate::math::f_sf(f_stat, k as f64, df.max(1) as f64);
-        (chi2, f_stat, k, p_val)
+        if let Ok(sol) = solve_linear(&sub_v, &sub_b, k) {
+            let chi2: f64 = sub_b.iter().zip(sol.iter()).map(|(b, s)| b * s).sum();
+            let chi2 = chi2.max(0.0);
+            let f_stat = chi2 / (k as f64);
+            let p_val = crate::math::f_sf(f_stat, k as f64, df.max(1) as f64);
+            (chi2, f_stat, k, p_val)
+        } else {
+            (f64::NAN, f64::NAN, k, f64::NAN)
+        }
     };
     build_logistic_output(
         design,
@@ -1293,9 +1321,6 @@ fn link_inv(link: OrdinalLink, p: f64) -> f64 {
 
 /// Computes exact two-sided 95% Student's t critical value via bisection on `t_two_sided_p`.
 pub(crate) fn inv_t_approx_975(df: usize) -> f64 {
-    if df > 100_000 {
-        return 1.959_963_984_540_054;
-    }
     let df_f = (df.max(1)) as f64;
     let mut lo = 1.0;
     let mut hi = 65.0;

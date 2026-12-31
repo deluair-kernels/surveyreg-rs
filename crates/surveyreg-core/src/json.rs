@@ -482,7 +482,9 @@ impl<'a> JsonParser<'a> {
                 )));
             }
             let val = self.parse_value()?;
-            map.insert(key, val);
+            if map.insert(key, val).is_some() {
+                return Err(SurveyError::ParseError("duplicate JSON key".into()));
+            }
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,

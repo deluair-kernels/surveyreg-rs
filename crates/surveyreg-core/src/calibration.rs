@@ -53,6 +53,24 @@ pub fn calibrate_greg(
     tol: f64,
     max_iter: usize,
 ) -> Result<CalibrationResult> {
+    if !tol.is_finite()
+        || tol <= 0.
+        || initial_weights.iter().any(|w| !w.is_finite() || *w < 0.)
+        || !initial_weights.iter().any(|w| *w > 0.)
+    {
+        return Err(SurveyError::InvalidValue(
+            "invalid calibration weights or tolerance".into(),
+        ));
+    }
+    if x_matrix
+        .iter()
+        .chain(population_totals)
+        .any(|v| !v.is_finite())
+    {
+        return Err(SurveyError::InvalidValue(
+            "nonfinite calibration input".into(),
+        ));
+    }
     if initial_weights.len() != n_obs {
         return Err(SurveyError::DimensionMismatch(format!(
             "initial_weights len {} != n_obs {n_obs}",
@@ -256,6 +274,15 @@ pub fn rake_margins(
     tol: f64,
     max_iter: usize,
 ) -> Result<RakingResult> {
+    if !tol.is_finite()
+        || tol <= 0.
+        || initial_weights.iter().any(|w| !w.is_finite() || *w < 0.)
+        || !initial_weights.iter().any(|w| *w > 0.)
+    {
+        return Err(SurveyError::InvalidValue(
+            "invalid calibration weights or tolerance".into(),
+        ));
+    }
     let n_obs = initial_weights.len();
     if n_obs == 0 {
         return Err(SurveyError::InvalidDesign(
@@ -379,6 +406,9 @@ pub fn calibrate_design(
         max_iter,
     )?;
 
+    if !cal_full.converged {
+        return Err(SurveyError::ConvergenceFailure("full calibration".into()));
+    }
     let cal_reps = if let Some(rep) = design.replicate_weights() {
         let r_count = rep.n_replicates();
         let n_threads = design.effective_threads().min(r_count).max(1);
@@ -395,6 +425,11 @@ pub fn calibrate_design(
                     tol,
                     max_iter,
                 )?;
+                if !res.converged {
+                    return Err(SurveyError::ConvergenceFailure(
+                        "replicate calibration".into(),
+                    ));
+                }
                 new_cols[r] = res.weights;
             }
         } else {
@@ -418,6 +453,11 @@ pub fn calibrate_design(
                                 tol,
                                 max_iter,
                             )?;
+                            if !res.converged {
+                                return Err(SurveyError::ConvergenceFailure(
+                                    "replicate calibration".into(),
+                                ));
+                            }
                             local.push((start_r + off, res.weights));
                         }
                         Ok(local)

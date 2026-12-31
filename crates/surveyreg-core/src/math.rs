@@ -179,16 +179,20 @@ pub fn sandwich_sym(inv_hess: &[f64], meat: &[f64], p: usize) -> Result<Vec<f64>
 ///
 /// Returns eigenvalues sorted in descending order.
 pub fn symmetric_eigenvalues(a: &[f64], n: usize) -> Result<Vec<f64>> {
+    let (mut eigs, _) = symmetric_eigen(a, n)?;
+    eigs.sort_by(|x, y| y.total_cmp(x));
+    Ok(eigs)
+}
+
+pub(crate) fn symmetric_eigen(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>)> {
     if a.len() != n * n {
         return Err(SurveyError::DimensionMismatch(format!(
             "expected {n}x{n} matrix for symmetric_eigenvalues"
         )));
     }
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    if n == 1 {
-        return Ok(vec![a[0]]);
+    let mut vectors = vec![0.; n * n];
+    for i in 0..n {
+        vectors[i * n + i] = 1.;
     }
     let mut m = vec![0.0; n * n];
     for i in 0..n {
@@ -233,6 +237,9 @@ pub fn symmetric_eigenvalues(a: &[f64], n: usize) -> Result<Vec<f64>> {
                 m[q * n + p] = 0.0;
 
                 for r in 0..n {
+                    let (vp, vq) = (vectors[r * n + p], vectors[r * n + q]);
+                    vectors[r * n + p] = c * vp - s * vq;
+                    vectors[r * n + q] = s * vp + c * vq;
                     if r == p || r == q {
                         continue;
                     }
@@ -249,9 +256,7 @@ pub fn symmetric_eigenvalues(a: &[f64], n: usize) -> Result<Vec<f64>> {
         }
     }
 
-    let mut eigs: Vec<f64> = (0..n).map(|i| m[i * n + i]).collect();
-    eigs.sort_by(|x, y| y.total_cmp(x));
-    Ok(eigs)
+    Ok(((0..n).map(|i| m[i * n + i]).collect(), vectors))
 }
 
 /// Computes `log(Gamma(z))` for `z > 0` using Lanczos approximation (`g = 7, n = 9`).
@@ -512,6 +517,9 @@ fn betacf(a: f64, b: f64, x: f64) -> f64 {
 
 /// Chi-square survival function `P(Chi^2_df >= x)`.
 pub fn chi2_sf(x: f64, df: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
     if x <= 0.0 || df <= 0.0 {
         return 1.0;
     }
@@ -520,6 +528,9 @@ pub fn chi2_sf(x: f64, df: f64) -> f64 {
 
 /// F-distribution survival function `P(F_{df1, df2} >= f)`.
 pub fn f_sf(f: f64, df1: f64, df2: f64) -> f64 {
+    if f.is_nan() {
+        return f64::NAN;
+    }
     if f <= 0.0 || df1 <= 0.0 || df2 <= 0.0 {
         return 1.0;
     }

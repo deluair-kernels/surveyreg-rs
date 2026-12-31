@@ -18,6 +18,10 @@ pub mod error;
 pub mod export;
 pub mod json;
 pub mod math;
+mod qr;
+mod robust;
+pub use robust::Covariance;
+pub mod simple;
 pub mod surveyfreq;
 pub mod surveylogistic;
 pub mod surveyphreg;
@@ -46,4 +50,4 @@ pub use surveylogistic::{
     fit_surveylogistic, LogisticFamily, OrdinalLink, SurveyLogisticResult, SurveyLogisticSpec,
 };
 pub use surveyphreg::{fit_surveyphreg, SurveyPhregResult, SurveyPhregSpec, TieMethod};
-pub use surveyreg::{fit_surveyreg, SurveyRegResult, SurveyRegSpec};
+pub use surveyreg::{fit_surveyreg, fit_surveyreg_with_covariance, SurveyRegResult, SurveyRegSpec};

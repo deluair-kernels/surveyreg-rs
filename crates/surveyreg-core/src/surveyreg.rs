@@ -4,7 +4,8 @@
 
 use crate::design::{SurveyDesign, VceMethod};
 use crate::error::{Result, SurveyError};
-use crate::math::{f_sf, invert_matrix, sandwich_sym, solve_linear, t_two_sided_p};
+use crate::math::{f_sf, sandwich_sym, solve_linear, t_two_sided_p};
+use crate::{qr, robust, Covariance};
 
 /// Specification for [`fit_surveyreg`].
 #[derive(Debug, Clone)]
@@ -33,6 +34,12 @@ impl Default for SurveyRegSpec {
 /// Fitted result from `PROC SURVEYREG`.
 #[derive(Debug, Clone)]
 pub struct SurveyRegResult {
+    /// Regressors dropped by weighted pivoted QR.
+    pub omitted: Vec<String>,
+    /// In-domain positive-weight records excluded for missing response or predictors.
+    pub missing: usize,
+    /// Largest diagonal of the weighted projection.
+    pub max_leverage: f64,
     /// Parameter names (`(Intercept)` + features).
     pub names: Vec<String>,
     /// Estimated regression coefficients `beta_hat`.
@@ -85,6 +92,24 @@ pub fn fit_surveyreg(
     domain: Option<&[bool]>,
     spec: &SurveyRegSpec,
 ) -> Result<SurveyRegResult> {
+    fit_surveyreg_with_covariance(design, y, x, n_features, domain, spec, Covariance::Design)
+}
+
+/// Fits linear regression with an explicit sandwich or design covariance estimator.
+pub fn fit_surveyreg_with_covariance(
+    design: &SurveyDesign,
+    y: &[f64],
+    x: &[f64],
+    n_features: usize,
+    domain: Option<&[bool]>,
+    spec: &SurveyRegSpec,
+    method: Covariance,
+) -> Result<SurveyRegResult> {
+    if method != Covariance::Design && !matches!(design.vce(), VceMethod::Taylor) {
+        return Err(SurveyError::InvalidSpec(
+            "cannot combine replicate and robust covariance".into(),
+        ));
+    }
     let n_obs = design.n_obs();
     if y.len() != n_obs {
         return Err(SurveyError::DimensionMismatch(format!(
@@ -147,23 +172,49 @@ pub fn fit_surveyreg(
     }
 
     let w_full = design.weights();
-    let mut n_domain = 0usize;
-    let mut sum_w_dom = 0.0;
+    let mut mask = vec![false; n_obs];
+    let mut missing = 0;
+    let mut sum_w_dom = 0.;
     for i in 0..n_obs {
-        let in_dom = domain.map(|d| d[i]).unwrap_or(true);
-        if in_dom && w_full[i] > 0.0 {
-            n_domain += 1;
-            sum_w_dom += w_full[i];
+        if w_full[i] == 0. || domain.is_some_and(|d| !d[i]) {
+            continue;
         }
+        let row = &x_full[i * p..(i + 1) * p];
+        if y[i].is_infinite() || row.iter().any(|v| v.is_infinite()) {
+            return Err(SurveyError::InvalidValue("infinite model value".into()));
+        }
+        if y[i].is_nan() || row.iter().any(|v| v.is_nan()) {
+            missing += 1;
+            continue;
+        }
+        mask[i] = true;
+        sum_w_dom += w_full[i];
     }
+    let n_domain = mask.iter().filter(|&&m| m).count();
+    if n_domain < 2 {
+        return Err(SurveyError::InvalidDesign(
+            "insufficient complete observations".into(),
+        ));
+    }
+    let fit = qr::fit(w_full, &x_full, y, p, &mask)?;
+    let beta = &fit.beta;
+    let omitted = names
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !fit.keep.contains(i))
+        .map(|(_, s)| s.clone())
+        .collect();
+    let names = fit.keep.iter().map(|&j| names[j].clone()).collect();
+    let width = p;
+    let p = beta.len();
     if n_domain <= p {
-        return Err(SurveyError::InvalidDesign(format!(
-            "domain observations ({n_domain}) must exceed parameter count ({p})"
-        )));
+        return Err(SurveyError::InvalidDesign(
+            "no residual degrees of freedom".into(),
+        ));
     }
-
-    let (beta, inv_xtx) = solve_wls(w_full, &x_full, y, n_obs, p, domain)?;
-
+    let domain = Some(mask.as_slice());
+    let mut residuals = vec![0.; n_obs];
+    let mut max_leverage = 0f64;
     // Residuals, weighted R^2, root MSE, and SRS score matrix for DEFF
     let mut y_mean = 0.0;
     for i in 0..n_obs {
@@ -182,10 +233,10 @@ pub fn fit_surveyreg(
         if !in_dom || w_full[i] == 0.0 {
             continue;
         }
-        let xi = &x_full[i * p..(i + 1) * p];
+        let xi = &x_full[i * width..(i + 1) * width];
         let mut yhat = 0.0;
         for j in 0..p {
-            yhat += xi[j] * beta[j];
+            yhat += xi[fit.keep[j]] * beta[j];
         }
         let resid = y[i] - yhat;
         let wi = w_full[i];
@@ -193,10 +244,13 @@ pub fn fit_surveyreg(
         let dy = y[i] - y_mean;
         sst_w += wi * dy * dy;
 
-        let wr = wi * resid;
-        let s_row = &mut scores[i * p..(i + 1) * p];
-        for j in 0..p {
-            s_row[j] = wr * xi[j];
+        residuals[i] = wi.sqrt() * resid;
+        max_leverage = max_leverage.max(fit.q.iter().map(|q| q[i] * q[i]).sum());
+        for (v, t) in scores[i * p..(i + 1) * p]
+            .iter_mut()
+            .zip(fit.transform.chunks_exact(p))
+        {
+            *v = residuals[i] * t.iter().zip(&fit.q).map(|(a, q)| a * q[i]).sum::<f64>();
         }
     }
     let r_squared = if sst_w > 0.0 {
@@ -206,22 +260,31 @@ pub fn fit_surveyreg(
     };
     let root_mse = (sse_w / (sum_w_dom * ((n_domain - p) as f64) / (n_domain as f64))).sqrt();
 
-    // Design-based VCE
-    let vcov = match design.vce() {
-        VceMethod::Taylor => {
-            let meat = design.taylor_variance_of_totals(&scores, p)?;
-            sandwich_sym(&inv_xtx, &meat, p)?
-        }
-        _ => design.replicate_variance(&beta, spec.n_boot, spec.seed, |w_rep| {
-            let (b_r, _) = solve_wls(w_rep, &x_full, y, n_obs, p, domain)?;
-            Ok(b_r)
-        })?,
+    let (vcov, df) = if method == Covariance::Design {
+        let v = match design.vce() {
+            VceMethod::Taylor => design.taylor_variance_of_totals(&scores, p)?,
+            _ => design.replicate_variance(beta, spec.n_boot, spec.seed, |w| {
+                let rep = qr::fit(w, &x_full, y, width, &mask)?;
+                if rep.keep != fit.keep {
+                    return Err(SurveyError::SingularMatrix(
+                        "replicate changed estimable columns".into(),
+                    ));
+                }
+                Ok(rep.beta)
+            })?,
+        };
+        (v, design.design_df())
+    } else {
+        robust::estimate(method, design, &fit, &mask, &residuals, &scores)?
     };
-
-    // SRS variance for DEFF (unclustered unequal-weight SRS sandwich)
-    let vcov_srs = srs_sandwich_from_scores(&scores, &inv_xtx, domain, n_obs, p)?;
-
-    let df = design.design_df();
+    if vcov.iter().any(|v| !v.is_finite()) {
+        return Err(SurveyError::InvalidValue("nonfinite covariance".into()));
+    }
+    let mut identity = vec![0.; p * p];
+    for j in 0..p {
+        identity[j * p + j] = 1.;
+    }
+    let vcov_srs = srs_sandwich_from_scores(&scores, &identity, domain, n_obs, p)?;
     let df_f = df as f64;
     let mut std_errors = Vec::with_capacity(p);
     let mut t_stats = Vec::with_capacity(p);
@@ -231,11 +294,11 @@ pub fn fit_surveyreg(
     for j in 0..p {
         let var_j = vcov[j * p + j].max(0.0);
         let se_j = var_j.sqrt();
-        let t_j = if se_j > 0.0 { beta[j] / se_j } else { 0.0 };
+        let t_j = if se_j > 0.0 { beta[j] / se_j } else { f64::NAN };
         let p_j = if se_j > 0.0 {
             t_two_sided_p(t_j, df_f)
         } else {
-            1.0
+            f64::NAN
         };
         let vsrs_j = vcov_srs[j * p + j];
         let deff_j = if vsrs_j > 1e-30 { var_j / vsrs_j } else { 1.0 };
@@ -246,11 +309,14 @@ pub fn fit_surveyreg(
     }
 
     let (wald_chi2, wald_f, wald_df1, wald_p_value) =
-        compute_joint_wald(&beta, &vcov, p, spec.add_intercept, df)?;
+        compute_joint_wald(beta, &vcov, p, spec.add_intercept, df)?;
 
     Ok(SurveyRegResult {
         names,
-        coefficients: beta,
+        coefficients: fit.beta,
+        omitted,
+        missing,
+        max_leverage,
         std_errors,
         t_stats,
         p_values,
@@ -269,45 +335,6 @@ pub fn fit_surveyreg(
         wald_df1,
         wald_p_value,
     })
-}
-
-fn solve_wls(
-    weights: &[f64],
-    x_full: &[f64],
-    y: &[f64],
-    n_obs: usize,
-    p: usize,
-    domain: Option<&[bool]>,
-) -> Result<(Vec<f64>, Vec<f64>)> {
-    let mut xtx = vec![0.0; p * p];
-    let mut xty = vec![0.0; p];
-    for i in 0..n_obs {
-        let in_dom = domain.map(|d| d[i]).unwrap_or(true);
-        if !in_dom {
-            continue;
-        }
-        let wi = weights[i];
-        if wi <= 0.0 {
-            continue;
-        }
-        let xi = &x_full[i * p..(i + 1) * p];
-        let wy = wi * y[i];
-        for a in 0..p {
-            let wxa = wi * xi[a];
-            xty[a] += wy * xi[a];
-            for b in a..p {
-                xtx[a * p + b] += wxa * xi[b];
-            }
-        }
-    }
-    for a in 0..p {
-        for b in (a + 1)..p {
-            xtx[b * p + a] = xtx[a * p + b];
-        }
-    }
-    let beta = solve_linear(&xtx, &xty, p)?;
-    let inv_xtx = invert_matrix(&xtx, p)?;
-    Ok((beta, inv_xtx))
 }
 
 /// Computes SRS unequal-weight sandwich variance `B * M_SRS * B` from observation scores.
@@ -370,7 +397,7 @@ pub(crate) fn compute_joint_wald(
     has_intercept: bool,
     df_design: usize,
 ) -> Result<(f64, f64, usize, f64)> {
-    let start = if has_intercept && p > 1 { 1 } else { 0 };
+    let start = usize::from(has_intercept);
     let k = p - start;
     if k == 0 {
         return Ok((0.0, 0.0, 0, 1.0));
@@ -378,12 +405,18 @@ pub(crate) fn compute_joint_wald(
     let mut sub_b = Vec::with_capacity(k);
     let mut sub_v = Vec::with_capacity(k * k);
     for i in start..p {
-        sub_b.push(beta[i]);
+        let se = vcov[i * p + i].sqrt();
+        if !(se.is_finite() && se > 0.) {
+            return Ok((f64::NAN, f64::NAN, k, f64::NAN));
+        }
+        sub_b.push(beta[i] / se);
         for j in start..p {
-            sub_v.push(vcov[i * p + j]);
+            sub_v.push(vcov[i * p + j] / se / vcov[j * p + j].sqrt());
         }
     }
-    let sol = solve_linear(&sub_v, &sub_b, k).unwrap_or_else(|_| vec![0.0; k]);
+    let Ok(sol) = solve_linear(&sub_v, &sub_b, k) else {
+        return Ok((f64::NAN, f64::NAN, k, f64::NAN));
+    };
     let chi2: f64 = sub_b.iter().zip(sol.iter()).map(|(b, s)| b * s).sum();
     let chi2 = chi2.max(0.0);
     let f_stat = chi2 / (k as f64);

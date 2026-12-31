@@ -42,6 +42,13 @@ pub fn surveyreg_to_json(res: &SurveyRegResult) -> JsonValue {
     }
     let mut out = BTreeMap::new();
     out.insert("procedure".into(), JsonValue::String("SURVEYREG".into()));
+    out.insert("rank".into(), JsonValue::Number(p as f64));
+    out.insert(
+        "omitted".into(),
+        JsonValue::Array(res.omitted.iter().cloned().map(JsonValue::String).collect()),
+    );
+    out.insert("missing".into(), JsonValue::Number(res.missing as f64));
+    out.insert("max_leverage".into(), JsonValue::Number(res.max_leverage));
     out.insert("n_obs".into(), JsonValue::Number(res.n_obs as f64));
     out.insert("n_domain".into(), JsonValue::Number(res.n_domain as f64));
     out.insert(

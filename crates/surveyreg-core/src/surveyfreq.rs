@@ -230,6 +230,11 @@ pub fn surveyfreq_oneway(
                 np.len()
             )));
         }
+        if np.iter().any(|v| !v.is_finite() || *v <= 0.) {
+            return Err(SurveyError::InvalidSpec(
+                "null probabilities must be positive and finite".into(),
+            ));
+        }
         let s: f64 = np.iter().sum();
         if (s - 1.0).abs() > 1e-6 {
             return Err(SurveyError::InvalidSpec(
@@ -642,7 +647,7 @@ pub fn surveyfreq_twoway(
             .map(|(a, b)| a * b)
             .sum::<f64>()
             .max(0.0),
-        Err(_) => 0.0,
+        Err(_) => f64::NAN,
     };
     let wald_chi2_p = chi2_sf(wald_chi2, q as f64);
     let wald_f = wald_chi2 / (q as f64);
@@ -650,7 +655,7 @@ pub fn surveyfreq_twoway(
     let wald_f_adj = if df_design >= q {
         ((df_design - q + 1) as f64) / ((q as f64) * (df_design as f64)) * wald_chi2
     } else {
-        wald_f
+        f64::NAN
     };
     let wald_f_adj_p = f_sf(wald_f_adj, q as f64, df_denom as f64);
 

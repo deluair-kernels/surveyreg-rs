@@ -111,9 +111,27 @@ impl Dataset {
 
     /// Returns a reference to a named column.
     pub fn column(&self, name: &str) -> Result<&Column> {
+        let col = self
+            .columns
+            .get(name)
+            .ok_or_else(|| SurveyError::UnknownColumn(name.to_string()))?;
+        if match col {
+            Column::Numeric(v) => v.iter().any(|x| !x.is_finite()),
+            Column::Categorical(v) => v.iter().any(|s| missing(s.trim())),
+        } {
+            return Err(SurveyError::InvalidValue(format!(
+                "missing value in column '{name}'"
+            )));
+        }
+        Ok(col)
+    }
+
+    /// Numeric model column retaining missing observations as NaN.
+    pub fn nullable_numeric(&self, name: &str) -> Result<&[f64]> {
         self.columns
             .get(name)
-            .ok_or_else(|| SurveyError::UnknownColumn(name.to_string()))
+            .ok_or_else(|| SurveyError::UnknownColumn(name.to_string()))?
+            .as_numeric()
     }
 
     /// Returns a numeric column slice by name.
@@ -150,13 +168,17 @@ impl Dataset {
                 ds.insert_column(col_name.clone(), Column::Numeric(Vec::new()))?;
                 continue;
             }
-            let is_numeric = arr
-                .iter()
-                .all(|v| matches!(v, JsonValue::Number(_) | JsonValue::Bool(_)));
+            let is_numeric = arr.iter().all(|v| {
+                matches!(
+                    v,
+                    JsonValue::Number(_) | JsonValue::Bool(_) | JsonValue::Null
+                )
+            });
             if is_numeric {
                 let mut vals = Vec::with_capacity(arr.len());
                 for item in arr {
                     match item {
+                        JsonValue::Null => vals.push(f64::NAN),
                         JsonValue::Number(x) => {
                             if !x.is_finite() {
                                 return Err(SurveyError::InvalidValue(format!(
@@ -181,11 +203,7 @@ impl Dataset {
                         JsonValue::String(s) => vals.push(s.clone()),
                         JsonValue::Number(x) => vals.push(format!("{x}")),
                         JsonValue::Bool(b) => vals.push(if *b { "1".into() } else { "0".into() }),
-                        JsonValue::Null => {
-                            return Err(SurveyError::InvalidValue(format!(
-                                "null value in column '{col_name}'"
-                            )));
-                        }
+                        JsonValue::Null => vals.push(String::new()),
                         _ => {
                             return Err(SurveyError::ParseError(format!(
                                 "nested object/array inside column '{col_name}'"
@@ -201,6 +219,12 @@ impl Dataset {
 
     /// Parses a [`Dataset`] from RFC 4180 CSV text with a header row.
     pub fn from_csv(csv_text: &str) -> Result<Self> {
+        let csv_text = csv_text.trim_start_matches('\u{feff}');
+        if !csv_text.contains('"') {
+            if let Some(ds) = numeric_csv(csv_text) {
+                return Ok(ds);
+            }
+        }
         let mut rows = parse_csv_rows(csv_text)?;
         if rows.is_empty() {
             return Err(SurveyError::ParseError("empty CSV input".into()));
@@ -227,9 +251,18 @@ impl Dataset {
 
         let mut ds = Dataset::new();
         for (name, raw) in header.into_iter().zip(raw_cols) {
+            if name.trim().is_empty() || ds.has_column(&name) {
+                return Err(SurveyError::ParseError(format!(
+                    "blank or duplicate header '{name}'"
+                )));
+            }
             let mut parsed_nums = Vec::with_capacity(raw.len());
             let mut all_numeric = !raw.is_empty();
             for s in &raw {
+                if missing(s.trim()) {
+                    parsed_nums.push(f64::NAN);
+                    continue;
+                }
                 if let Ok(v) = s.trim().parse::<f64>() {
                     if v.is_finite() {
                         parsed_nums.push(v);
@@ -315,4 +348,74 @@ fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>> {
         rows.push(current_row);
     }
     Ok(rows)
+}
+
+fn missing(s: &str) -> bool {
+    s.is_empty()
+        || s == "."
+        || ["na", "nan", "null", "n/a"]
+            .iter()
+            .any(|v| s.eq_ignore_ascii_case(v))
+}
+
+// Common unquoted numeric exports can bypass allocating a String per cell.
+// Return None to let the full parser diagnose malformed or mixed-type input.
+fn numeric_csv(text: &str) -> Option<Dataset> {
+    let (header, body) = text.split_once('\n')?;
+    let names: Vec<_> = header.trim_end_matches('\r').split(',').collect();
+    let n = names.len();
+    let parse = |part: &str| {
+        let mut cols = vec![Vec::new(); n];
+        for line in part.lines().filter(|line| !line.is_empty()) {
+            let mut fields = line.split(',');
+            for col in &mut cols {
+                let cell = fields.next()?.trim();
+                let v = match cell.parse::<f64>() {
+                    Ok(v) if v.is_finite() => v,
+                    _ if missing(cell) => f64::NAN,
+                    _ => return None,
+                };
+                col.push(v);
+            }
+            if fields.next().is_some() {
+                return None;
+            }
+        }
+        Some(cols)
+    };
+    let mut columns = if body.len() < 512 * 1024 {
+        parse(body)?
+    } else {
+        let mut ranges = vec![0];
+        for i in 1..4 {
+            let start = body.len() / 4 * i;
+            let boundary = body.as_bytes()[start..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(body.len(), |j| start + j + 1);
+            ranges.push(boundary);
+        }
+        ranges.push(body.len());
+        std::thread::scope(|scope| {
+            let tasks: Vec<_> = ranges
+                .windows(2)
+                .map(|w| scope.spawn(|| parse(&body[w[0]..w[1]])))
+                .collect();
+            let mut out = vec![Vec::new(); n];
+            for task in tasks {
+                for (dest, mut src) in out.iter_mut().zip(task.join().ok()??) {
+                    dest.append(&mut src);
+                }
+            }
+            Some(out)
+        })?
+    };
+    let mut ds = Dataset::new();
+    for (name, col) in names.into_iter().zip(columns.drain(..)) {
+        if name.trim().is_empty() || ds.has_column(name) || col.is_empty() {
+            return None;
+        }
+        ds.insert_column(name, Column::Numeric(col)).ok()?;
+    }
+    Some(ds)
 }

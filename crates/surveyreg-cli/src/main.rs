@@ -11,12 +11,12 @@ use std::fs;
 use std::io::{self, Read};
 use std::process;
 use surveyreg_core::{
-    calibrate_greg, calibration_to_json, fit_surveylogistic, fit_surveyphreg, fit_surveyreg,
-    oneway_to_json, parse_domain_mask, rake_margins, raking_to_json, replicates_to_json,
-    surveyfreq_oneway, surveyfreq_twoway, surveylogistic_to_json, surveyphreg_to_json,
-    surveyreg_to_json, twoway_to_json, CalibrationMethod, Dataset, JsonValue, LogisticFamily,
-    OrdinalLink, RakingMargin, Result, SurveyDesign, SurveyError, SurveyFreqSpec,
-    SurveyLogisticSpec, SurveyPhregSpec, SurveyRegSpec, TieMethod,
+    calibrate_greg, calibration_to_json, fit_surveylogistic, fit_surveyphreg,
+    fit_surveyreg_with_covariance, oneway_to_json, parse_domain_mask, rake_margins, raking_to_json,
+    replicates_to_json, surveyfreq_oneway, surveyfreq_twoway, surveylogistic_to_json,
+    surveyphreg_to_json, surveyreg_to_json, twoway_to_json, CalibrationMethod, Covariance, Dataset,
+    JsonValue, LogisticFamily, OrdinalLink, RakingMargin, Result, SurveyDesign, SurveyError,
+    SurveyFreqSpec, SurveyLogisticSpec, SurveyPhregSpec, SurveyRegSpec, TieMethod,
 };
 
 fn main() {
@@ -208,12 +208,16 @@ fn write_output(path: Option<&str>, content: &str) -> Result<()> {
     }
 }
 
-fn build_x_matrix(ds: &Dataset, x_names: &[String]) -> Result<Vec<f64>> {
+fn build_x_matrix(ds: &Dataset, x_names: &[String], allow_missing: bool) -> Result<Vec<f64>> {
     let n = ds.n_rows();
     let p = x_names.len();
     let mut cols: Vec<&[f64]> = Vec::with_capacity(p);
     for name in x_names {
-        cols.push(ds.numeric(name)?);
+        cols.push(if allow_missing {
+            ds.nullable_numeric(name)?
+        } else {
+            ds.numeric(name)?
+        });
     }
     let mut mat = Vec::with_capacity(n * p);
     for i in 0..n {
@@ -267,15 +271,37 @@ fn handle_surveyreg(
         .map(|v| v as u64)
         .unwrap_or(2026_1231);
 
-    let y = ds.numeric(y_name)?;
-    let x = build_x_matrix(ds, &x_names)?;
+    let y = ds.nullable_numeric(y_name)?;
+    let x = build_x_matrix(ds, &x_names, true)?;
     let spec = SurveyRegSpec {
         add_intercept,
         feature_names: x_names.clone(),
         n_boot,
         seed,
     };
-    let res = fit_surveyreg(design, y, &x, x_names.len(), domain, &spec)?;
+    let method = match model
+        .get("covariance")
+        .map_or(Some("design"), JsonValue::as_str)
+    {
+        Some("design") => Covariance::Design,
+        Some("hc0") => Covariance::Hc0,
+        Some("hc1") => Covariance::Hc1,
+        Some("hc2") => Covariance::Hc2,
+        Some("hc3") => Covariance::Hc3,
+        Some("crv1") => Covariance::Crv1,
+        Some("crv2") => Covariance::Crv2,
+        Some("crv3") => Covariance::Crv3,
+        Some("hac") => Covariance::Hac(
+            model
+                .get("lags")
+                .and_then(JsonValue::as_f64)
+                .filter(|v| *v >= 0. && v.fract() == 0.)
+                .ok_or_else(|| SurveyError::InvalidSpec("HAC requires integer lags >= 0".into()))?
+                as usize,
+        ),
+        _ => return Err(SurveyError::InvalidSpec("unknown model.covariance".into())),
+    };
+    let res = fit_surveyreg_with_covariance(design, y, &x, x_names.len(), domain, &spec, method)?;
     Ok(surveyreg_to_json(&res))
 }
 
@@ -344,7 +370,7 @@ fn handle_surveylogistic(
         y_cat.push(val.round() as usize);
     }
 
-    let x = build_x_matrix(ds, &x_names)?;
+    let x = build_x_matrix(ds, &x_names, false)?;
     let spec = SurveyLogisticSpec {
         family,
         add_intercept,
@@ -404,8 +430,11 @@ fn handle_surveyphreg(
 
     let time = ds.numeric(time_name)?;
     let status_num = ds.numeric(status_name)?;
+    if status_num.iter().any(|&v| v != 0. && v != 1.) {
+        return Err(SurveyError::InvalidValue("status must be 0 or 1".into()));
+    }
     let status: Vec<bool> = status_num.iter().map(|&v| v > 0.0).collect();
-    let x = build_x_matrix(ds, &x_names)?;
+    let x = build_x_matrix(ds, &x_names, false)?;
 
     let spec = SurveyPhregSpec {
         ties,
@@ -565,7 +594,7 @@ fn handle_calibrate(ds: &Dataset, design: &SurveyDesign, root: &JsonValue) -> Re
         .get("intercept")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let x_raw = build_x_matrix(ds, &x_names)?;
+    let x_raw = build_x_matrix(ds, &x_names, false)?;
     let n = ds.n_rows();
     let p_raw = x_names.len();
     let (x_mat, n_aux) = if add_intercept {

@@ -1,4 +1,4 @@
-"""Deterministic synthetic complex-survey dataset generator for surveyreg-rs parity and scale benchmarks."""
+"""Deterministic synthetic complex-survey dataset generator for surveyreg-rs untimed numerical checks."""
 
 from __future__ import annotations
 

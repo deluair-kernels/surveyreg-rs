@@ -154,9 +154,9 @@ pub struct SurveyDesign {
     n_obs: usize,
     weights: Vec<f64>,
     psu_ids: Vec<usize>,
-    stage2_psu_ids: Option<Vec<usize>>,
+    stage2_groups: Option<Vec<Vec<Vec<usize>>>>,
     strata_psus: Vec<Vec<usize>>,
-    psu_obs: Vec<Vec<usize>>,
+    pub(crate) psu_obs: Vec<Vec<usize>>,
     psu_stratum: Vec<usize>,
     fpc_per_stratum: Vec<f64>,
     stage2_fpc_per_psu: Option<Vec<f64>>,
@@ -190,7 +190,7 @@ impl SurveyDesign {
             }
             sum_w += w;
         }
-        if sum_w <= 0.0 {
+        if !sum_w.is_finite() || sum_w <= 0.0 {
             return Err(SurveyError::InvalidDesign(
                 "sum of survey weights must be strictly positive".into(),
             ));
@@ -339,7 +339,7 @@ impl SurveyDesign {
             n_obs,
             weights,
             psu_ids,
-            stage2_psu_ids: None,
+            stage2_groups: None,
             strata_psus,
             psu_obs,
             psu_stratum,
@@ -400,6 +400,11 @@ impl SurveyDesign {
                         "stage2_fpc must be finite >= 0".into(),
                     ));
                 }
+                if self.psu_obs[pid].iter().any(|&i| vals[i] != raw) {
+                    return Err(SurveyError::InvalidDesign(
+                        "inconsistent stage two FPC within PSU".into(),
+                    ));
+                }
                 let m_hj = psu_ssu_counts[pid] as f64;
                 out[pid] = if raw > 1.0 {
                     if raw < m_hj {
@@ -417,7 +422,15 @@ impl SurveyDesign {
             None
         };
 
-        self.stage2_psu_ids = Some(s2_ids);
+        let mut groups = vec![Vec::new(); n_psus];
+        let mut units = vec![Vec::new(); ssu_map.len()];
+        for (i, id) in s2_ids.into_iter().enumerate() {
+            units[id].push(i);
+        }
+        for unit in units {
+            groups[self.psu_ids[unit[0]]].push(unit);
+        }
+        self.stage2_groups = Some(groups);
         self.stage2_fpc_per_psu = s2_fpc_per_psu;
         Ok(self)
     }
@@ -478,7 +491,7 @@ impl SurveyDesign {
             }
             sum_w += w;
         }
-        if sum_w <= 0.0 {
+        if !sum_w.is_finite() || sum_w <= 0.0 {
             return Err(SurveyError::InvalidDesign(
                 "sum of calibrated weights must be strictly positive".into(),
             ));
@@ -606,11 +619,11 @@ impl SurveyDesign {
         let r_count = hadamard.len();
         let mut rep_cols = vec![vec![0.0; self.n_obs]; r_count];
         let delta = 1.0 - rho;
-        let plus_factor = 1.0 + delta;
-        let minus_factor = 1.0 - delta;
 
         for (r, h_row) in hadamard.iter().enumerate() {
             for (h, psus) in self.strata_psus.iter().enumerate() {
+                let perturb = delta * (1. - self.fpc_per_stratum[h]).sqrt();
+                let (plus_factor, minus_factor) = (1. + perturb, 1. - perturb);
                 let sign = h_row[h + 1];
                 let (f0, f1) = if sign > 0 {
                     (plus_factor, minus_factor)
@@ -632,6 +645,11 @@ impl SurveyDesign {
 
     /// Generates unstratified Delete-1 PSU Jackknife (`JK1`) replicate weights.
     pub fn generate_jk1_weights(&self) -> Result<ReplicateWeights> {
+        if self.n_strata() != 1 {
+            return Err(SurveyError::InvalidDesign(
+                "use JKn for multiple strata".into(),
+            ));
+        }
         let r_count = self.n_psus();
         if r_count < 2 {
             return Err(SurveyError::InvalidDesign(
@@ -655,7 +673,12 @@ impl SurveyDesign {
             rep_cols.push(col);
         }
         let scale = ((r_count - 1) as f64) / (r_count as f64);
-        ReplicateWeights::new(rep_cols, scale, None, true)
+        ReplicateWeights::new(
+            rep_cols,
+            scale,
+            Some(vec![1. - self.fpc_per_stratum[0]; r_count]),
+            true,
+        )
     }
 
     /// Generates stratified Delete-1 PSU Jackknife (`JKn`) replicate weights with FPC adjustment.
@@ -712,25 +735,52 @@ impl SurveyDesign {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
         let mut rep_cols = vec![self.weights.clone(); n_rep];
 
+        let mut counts = Vec::new();
+        let mut sub_counts = Vec::new();
         for col in &mut rep_cols {
             for (h, psus) in self.strata_psus.iter().enumerate() {
                 let n_h = psus.len();
-                if n_h < 2 {
-                    continue;
-                }
                 let m_h = n_h - 1;
                 let f_h = self.fpc_per_stratum[h];
-                let scale_factor = ((1.0 - f_h) * (m_h as f64) / ((n_h - 1) as f64)).sqrt();
-                let mut counts = vec![0usize; n_h];
+                let scale_factor = (1. - f_h).sqrt();
+                counts.clear();
+                counts.resize(n_h, 0usize);
                 for _ in 0..m_h {
                     let pick = (rng.next_u64() as usize) % n_h;
                     counts[pick] += 1;
                 }
-                let ratio = (n_h as f64) / (m_h as f64);
+                let ratio = (n_h as f64) / (m_h.max(1) as f64);
                 for (j, &pid) in psus.iter().enumerate() {
-                    let lambda = 1.0 - scale_factor + scale_factor * ratio * (counts[j] as f64);
+                    let lambda = if n_h == 1 {
+                        1.
+                    } else {
+                        1.0 - scale_factor + scale_factor * ratio * (counts[j] as f64)
+                    };
                     for &i in &self.psu_obs[pid] {
                         col[i] *= lambda;
+                    }
+                    if let Some(groups) = &self.stage2_groups {
+                        let units = &groups[pid];
+                        let m = units.len();
+                        if m < 2 || f_h == 0. {
+                            continue;
+                        }
+                        let f2 = self.stage2_fpc_per_psu.as_ref().map_or(0., |v| v[pid]);
+                        // E(lambda^2)=2-f1 under first-stage SRSWOR. Normalize
+                        // the independent SSU perturbation to variance f1*(1-f2).
+                        let second_moment = if n_h == 1 { 1. } else { 2. - f_h };
+                        let a = (f_h * (1. - f2) / second_moment).sqrt();
+                        sub_counts.clear();
+                        sub_counts.resize(m, 0usize);
+                        for _ in 1..m {
+                            sub_counts[rng.next_u64() as usize % m] += 1;
+                        }
+                        for (unit, &hits) in units.iter().zip(&sub_counts) {
+                            let factor = 1. - a + a * m as f64 * hits as f64 / (m - 1) as f64;
+                            for &i in unit {
+                                col[i] *= factor;
+                            }
+                        }
                     }
                 }
             }
@@ -845,8 +895,6 @@ impl SurveyDesign {
                             *v *= inv_tot;
                         }
                     }
-                    let denom = (lonely_strata.len().max(1)) as f64;
-                    let _ = denom;
                     for h in lonely_strata {
                         let pid = self.strata_psus[h][0];
                         let z = &psu_totals[pid * dim..(pid + 1) * dim];
@@ -864,16 +912,7 @@ impl SurveyDesign {
         }
 
         // Stage-2 contribution when present and stage-1 FPC > 0
-        if let Some(ref s2_ids) = self.stage2_psu_ids {
-            let mut s2_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-            for (i, &s2id) in s2_ids.iter().enumerate() {
-                s2_map.entry(s2id).or_default().push(i);
-            }
-            let mut psu_ssus: Vec<Vec<usize>> = vec![Vec::new(); n_psus];
-            for (&s2id, obs_list) in &s2_map {
-                let pid = self.psu_ids[obs_list[0]];
-                psu_ssus[pid].push(s2id);
-            }
+        if let Some(psu_ssus) = &self.stage2_groups {
             for (pid, ssus) in psu_ssus.iter().enumerate() {
                 let h = self.psu_stratum[pid];
                 let f1 = self.fpc_per_stratum[h];
@@ -889,14 +928,12 @@ impl SurveyDesign {
                 let factor = f1 * (1.0 - f2) * (m_hj as f64) / ((m_hj - 1) as f64);
                 let mut ssu_totals = vec![0.0; m_hj * dim];
                 let mut mean_hj = vec![0.0; dim];
-                for (idx, &s2id) in ssus.iter().enumerate() {
-                    if let Some(obs_list) = s2_map.get(&s2id) {
-                        for &i in obs_list {
-                            for k in 0..dim {
-                                let v = scores[i * dim + k];
-                                ssu_totals[idx * dim + k] += v;
-                                mean_hj[k] += v;
-                            }
+                for (idx, obs_list) in ssus.iter().enumerate() {
+                    for &i in obs_list {
+                        for k in 0..dim {
+                            let v = scores[i * dim + k];
+                            ssu_totals[idx * dim + k] += v;
+                            mean_hj[k] += v;
                         }
                     }
                 }
@@ -936,7 +973,13 @@ impl SurveyDesign {
     where
         F: Fn(&[f64]) -> Result<Vec<f64>> + Sync,
     {
-        let rep = self.ensure_replicates(n_boot_default, seed)?;
+        let generated;
+        let rep = if let Some(saved) = self.replicate_weights.as_ref() {
+            saved
+        } else {
+            generated = self.ensure_replicates(n_boot_default, seed)?;
+            &generated
+        };
         let r_count = rep.n_replicates();
         let dim = full_theta.len();
         let n_threads = self.effective_threads().min(r_count).max(1);
@@ -1051,14 +1094,35 @@ impl SurveyDesign {
             }
         };
 
+        for key in ["strata", "psu", "stage2_psu", "fpc", "stage2_fpc", "vce"] {
+            if obj.get(key).is_some_and(|v| v.as_str().is_none()) {
+                return Err(SurveyError::InvalidDesign(format!(
+                    "{key} must be a string"
+                )));
+            }
+        }
+        if obj.contains_key("stage2_fpc") && !obj.contains_key("stage2_psu") {
+            return Err(SurveyError::InvalidDesign(
+                "stage2_fpc requires stage2_psu".into(),
+            ));
+        }
         let weights = if let Some(w_name) = obj.get("weights").and_then(|v| v.as_str()) {
             ds.numeric(w_name)?.to_vec()
         } else if let Some(w_arr) = obj.get("weights").and_then(|v| v.as_array()) {
             parse_f64_array(w_arr, "design.weights")?
+        } else if obj.contains_key("weights") {
+            return Err(SurveyError::InvalidDesign(
+                "weights must be a column or array".into(),
+            ));
         } else {
             vec![1.0; ds.n_rows()]
         };
 
+        if weights.len() != ds.n_rows() {
+            return Err(SurveyError::DimensionMismatch(
+                "design weights must match data rows".into(),
+            ));
+        }
         let strata = if let Some(s_name) = obj.get("strata").and_then(|v| v.as_str()) {
             let (ids, _) = ds.column(s_name)?.to_group_ids();
             Some(ids)
